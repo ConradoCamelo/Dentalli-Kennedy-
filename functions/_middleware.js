@@ -24,6 +24,9 @@ function ensureSchema(db) {
         db.prepare("CREATE INDEX IF NOT EXISTS hits_ts ON hits(ts)"),
         db.prepare("CREATE INDEX IF NOT EXISTS hits_ip ON hits(ip, ts)"),
       ])
+      // coluna net: IPv4 inteiro ou o bloco /64 do IPv6 (o mesmo aparelho troca o fim do IPv6)
+      .then(() => db.prepare("ALTER TABLE hits ADD COLUMN net TEXT").run().catch(() => {}))
+      .then(() => db.prepare("CREATE INDEX IF NOT EXISTS hits_net ON hits(net, ts)").run())
       .catch((err) => {
         schemaReady = null;
         throw err;
@@ -41,6 +44,20 @@ function siteOf(url) {
   return url.hostname.replace(/^www\./, "");
 }
 
+// IPv4 fica como está; IPv6 vira o prefixo /64 (os 4 primeiros blocos), ex.: 2804:14c:1a2:3b4::/64
+function netOf(ip) {
+  const raw = String(ip || "").trim().toLowerCase().split("%")[0];
+  if (!raw.includes(":")) return raw;
+  const mapped = raw.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return mapped[1];
+  const [head, tail] = raw.split("::");
+  const a = head ? head.split(":") : [];
+  const b = tail ? tail.split(":") : [];
+  const blocks = tail === undefined ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b];
+  return blocks.slice(0, 4).map((x) => (parseInt(x, 16) || 0).toString(16)).join(":") + "::/64";
+}
+const isV6 = (key) => String(key || "").includes(":");
+
 function clip(value, max) {
   if (value == null) return null;
   const text = String(value);
@@ -52,7 +69,7 @@ async function record(env, request, data) {
   const ip = request.headers.get("CF-Connecting-IP") || "desconhecido";
   await ensureSchema(env.DB);
   await env.DB.prepare(
-    "INSERT INTO hits (ts, site, path, kind, ip, country, region, city, asn, org, ua, ref, gclid, ctx) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    "INSERT INTO hits (ts, site, path, kind, ip, net, country, region, city, asn, org, ua, ref, gclid, ctx) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
   )
     .bind(
       Date.now(),
@@ -60,6 +77,7 @@ async function record(env, request, data) {
       clip(data.path, 300),
       data.kind,
       clip(ip, 64),
+      clip(netOf(ip), 64),
       clip(cf.country, 8),
       clip(cf.region, 80),
       clip(cf.city, 80),
@@ -238,6 +256,7 @@ const ICON = {
   refresh: '<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>',
   copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   back: '<path d="m15 18-6-6 6-6"/>',
+  bolt: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8Z"/>',
   server: '<rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 7h.01M6 17h.01"/>',
 };
 const icon = (name, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name]}</svg>`;
@@ -270,7 +289,7 @@ a{color:inherit}
 .ic-blue{background:var(--blueSoft);color:var(--blue)}.ic-slate{background:var(--slateSoft);color:var(--slate)}.ic-amber{background:var(--amberSoft);color:var(--amber)}.ic-green{background:var(--greenSoft);color:var(--green)}.ic-red{background:var(--redSoft);color:var(--red)}
 .alert{border-radius:14px;padding:16px 18px;margin-bottom:20px;display:flex;gap:14px;align-items:flex-start}
 .alert[data-autohide]{overflow:hidden;transition:opacity .5s ease,max-height .5s ease .3s,margin .5s ease .3s,padding .5s ease .3s;max-height:200px}.alert.is-hiding{opacity:0;max-height:0;margin-bottom:0;padding-top:0;padding-bottom:0;border-width:0}
-.alert--red{background:var(--redSoft);border:1px solid var(--redLine)}.alert--green{background:var(--greenSoft);border:1px solid #bbf7d0;align-items:center}
+.alert--red{background:var(--redSoft);border:1px solid var(--redLine)}.alert--amber{background:var(--amberSoft);border:1px solid #fde68a}.ipchips.ipchips--amber code{border-color:#fcd34d;color:#92400e}.b-amber{background:var(--amberSoft);color:var(--amber);border:1px solid #fde68a}.alert--green{background:var(--greenSoft);border:1px solid #bbf7d0;align-items:center}
 .alert__body{flex:1;min-width:0}.alert h2{font-size:14.5px;margin:0 0 2px}.alert p{margin:0;color:var(--ink2);font-size:13px}
 .ipchips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0}.ipchip{display:inline-flex;align-items:center;gap:5px;text-decoration:none;color:#7f1d1d}.ipchips .ipchip--bot code{background:#7f1d1d;color:#fff;border-color:#7f1d1d}.ipchip:hover code{border-color:var(--red)}
 .ipchips code{background:#fff;border:1px solid var(--redLine);border-radius:7px;padding:3px 8px;font:12.5px ui-monospace,SFMono-Regular,Consolas,monospace;color:#7f1d1d;word-break:break-all}
@@ -311,6 +330,8 @@ async function admin(context) {
 
   await ensureSchema(env.DB);
   context.waitUntil(env.DB.prepare("DELETE FROM hits WHERE ts < ?").bind(Date.now() - KEEP_DAYS * DAY).run().catch(() => {}));
+
+  await fillNet(env.DB);
 
   const url = new URL(request.url);
   const q = url.searchParams;
@@ -361,7 +382,7 @@ async function admin(context) {
   <div class="top__meta"><span>Atualizado às ${esc(fmtTime(Date.now()))}</span><a class="btn btn--dark" href="${esc(link())}">${icon("refresh", 16)}Atualizar</a></div>
 </div></header>
 <main class="wrap">${toolbar}${content}
-<p class="foot">Registros guardados por ${KEEP_DAYS} dias · horários de Fortaleza · robôs e servidores (Google, Amazon, Microsoft…) ficam ocultos na lista; se um robô que não é do Google clicar no anúncio, ele aparece no alerta</p>
+<p class="foot">Registros guardados por ${KEEP_DAYS} dias · horários de Fortaleza · IPv6 agrupado pelo bloco /64 · suspeito: ${SUS_CLICKS}+ cliques em anúncio em 7 dias sem contato · robôs e servidores (Google, Amazon, Microsoft…) ficam ocultos na lista; se um robô que não é do Google clicar no anúncio, ele aparece no alerta</p>
 <div class="credit"><img src="${BRAND_LOGO}" alt="" width="28" height="28">CrioScience <em>· Aplicações web</em></div>
 </main>
 <script>
@@ -371,6 +392,17 @@ document.querySelectorAll("tr[data-href]").forEach(function(r){r.addEventListene
 document.addEventListener("click",function(e){var b=e.target.closest("[data-copy]");if(!b)return;var t=b.getAttribute("data-copy");var done=function(){var l=b.querySelector("span");var o=l.textContent;l.textContent="Copiado!";setTimeout(function(){l.textContent=o},1800)};if(navigator.clipboard){navigator.clipboard.writeText(t).then(done,function(){})}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();done()}});
 </script></body></html>`;
   return new Response(html, { headers: PANEL_HEADERS });
+}
+
+// Registros gravados antes da coluna net: IPv4 direto no SQL, IPv6 calculado aqui (até 300 por vez)
+async function fillNet(db) {
+  try {
+    await db.prepare("UPDATE hits SET net = ip WHERE net IS NULL AND ip NOT LIKE '%:%'").run();
+    const v6 = (await db.prepare("SELECT DISTINCT ip FROM hits WHERE net IS NULL LIMIT 300").all()).results || [];
+    if (v6.length) await db.batch(v6.map((r) => db.prepare("UPDATE hits SET net = ? WHERE ip = ? AND net IS NULL").bind(netOf(r.ip), r.ip)));
+  } catch {
+    /* segue com o que já tem */
+  }
 }
 
 function filters(state, alias = "") {
@@ -391,9 +423,56 @@ function filters(state, alias = "") {
 // Google LLC com clique de anúncio = o próprio Google revisando a página (não cobra, não bloquear)
 const isGoogle = (org) => /google/i.test(org || "");
 // Servidor que não é do Google clicando no anúncio = robô gastando verba
-const botClicker = (r) => isServer(r.org) && !isGoogle(r.org) && r.ads >= 1;
-const suspiciousPerson = (r) => !isServer(r.org) && (r.ads >= 3 || (r.ads >= 2 && !r.wa && !r.tel));
+// Regras (cada clique em anúncio = um gclid diferente; recarregar a mesma página não conta de novo)
+const SUS_CLICKS = 4; // 4 ou mais cliques em anúncio...
+const SUS_WINDOW = 7 * DAY; // ...dentro de 7 dias, sem nenhum contato
+const BURST_CLICKS = 3; // rajada: 3 ou mais cliques...
+const BURST_WINDOW = 30 * 60000; // ...em menos de 30 minutos
+
+// Maior número de cliques dentro de uma janela de tempo (lista de horários em ordem crescente)
+function maxInWindow(times, windowMs) {
+  let best = 0;
+  for (let i = 0, j = 0; j < times.length; j++) {
+    while (times[j] - times[i] >= windowMs) i++;
+    best = Math.max(best, j - i + 1);
+  }
+  return best;
+}
+
+// Quem entrou em contato (WhatsApp ou ligação) em qualquer momento guardado nunca é suspeito
+const contacted = (r) => !!(r.wa || r.tel || r.everContact);
+const botClicker = (r) => isServer(r.org) && !isGoogle(r.org) && r.ads >= 1 && !contacted(r);
+const suspiciousPerson = (r) => !isServer(r.org) && !contacted(r) && (r.ads7 || 0) >= SUS_CLICKS;
 const suspicious = (r) => botClicker(r) || suspiciousPerson(r);
+const isBurst = (r) => (r.burst || 0) >= BURST_CLICKS;
+
+// Horários dos cliques em anúncio por grupo (IPv4 ou /64) e quem já entrou em contato
+async function clickFacts(env, state, keys) {
+  const out = new Map();
+  if (!keys.length) return out;
+  const f = filters({ ...state, servers: true });
+  const marks = keys.map(() => "?").join(",");
+  const clicks =
+    (await env.DB.prepare(
+      `SELECT net, MIN(ts) ts FROM hits WHERE ${f.sql} AND gclid IS NOT NULL AND net IN (${marks}) GROUP BY net, gclid ORDER BY ts`
+    )
+      .bind(...f.args, ...keys)
+      .all()).results || [];
+  const ever =
+    (await env.DB.prepare(`SELECT DISTINCT net FROM hits WHERE kind IN ('whatsapp','phone') AND net IN (${marks})`).bind(...keys).all()).results || [];
+  const everSet = new Set(ever.map((r) => r.net));
+  for (const key of keys) out.set(key, { times: [], everContact: everSet.has(key) });
+  for (const c of clicks) out.get(c.net)?.times.push(c.ts);
+  for (const v of out.values()) {
+    v.ads7 = maxInWindow(v.times, SUS_WINDOW);
+    v.burst = maxInWindow(v.times, BURST_WINDOW);
+    v.lastAd = v.times.length ? v.times[v.times.length - 1] : null;
+  }
+  return out;
+}
+
+const keyLabel = (key) => String(key || "");
+const copyList = (list) => list.filter((r) => !isV6(r.net)).map((r) => r.net);
 
 function kpi(iconName, tone, value, label) {
   return `<div class="kpi"><span class="kpi__ic ic-${tone}">${icon(iconName, 20)}</span><div><b>${value}</b><span>${label}</span></div></div>`;
@@ -402,17 +481,17 @@ function kpi(iconName, tone, value, label) {
 async function summaryView(env, state, link) {
   const f = filters(state);
   const totals =
-    (await env.DB.prepare(`SELECT SUM(kind='view') views, COUNT(DISTINCT ip) ips, COUNT(DISTINCT gclid) ads, SUM(kind='whatsapp') wa, SUM(kind='phone') tel FROM hits WHERE ${f.sql}`)
+    (await env.DB.prepare(`SELECT SUM(kind='view') views, COUNT(DISTINCT COALESCE(net, ip)) ips, COUNT(DISTINCT gclid) ads, SUM(kind='whatsapp') wa, SUM(kind='phone') tel FROM hits WHERE ${f.sql}`)
       .bind(...f.args)
       .first()) || {};
 
   const rows =
     (
       await env.DB.prepare(
-        `SELECT ip, SUM(kind='view') views, COUNT(DISTINCT gclid) ads, SUM(kind='whatsapp') wa, SUM(kind='phone') tel,
+        `SELECT net, COUNT(DISTINCT ip) addrs, SUM(kind='view') views, COUNT(DISTINCT gclid) ads, SUM(kind='whatsapp') wa, SUM(kind='phone') tel,
                 MIN(ts) first, MAX(ts) last, MAX(city) city, MAX(region) region, MAX(country) country, MAX(org) org,
                 GROUP_CONCAT(DISTINCT site) sites
-         FROM hits WHERE ${f.sql} GROUP BY ip ${state.ads ? "HAVING ads > 0" : ""}
+         FROM hits WHERE ${f.sql} GROUP BY net ${state.ads ? "HAVING ads > 0" : ""}
          ORDER BY ads DESC, last DESC LIMIT 300`
       )
         .bind(...f.args)
@@ -424,15 +503,22 @@ async function summaryView(env, state, link) {
   const botRows =
     (
       await env.DB.prepare(
-        `SELECT ip, COUNT(DISTINCT gclid) ads, SUM(kind='whatsapp') wa, SUM(kind='phone') tel, MAX(org) org
-         FROM hits WHERE ${bf.sql} AND ${HOSTING_SQL} AND (org NOT LIKE '%Google%') GROUP BY ip HAVING ads > 0 ORDER BY ads DESC LIMIT 100`
+        `SELECT net, COUNT(DISTINCT gclid) ads, SUM(kind='whatsapp') wa, SUM(kind='phone') tel, MAX(org) org
+         FROM hits WHERE ${bf.sql} AND ${HOSTING_SQL} AND (org NOT LIKE '%Google%') GROUP BY net HAVING ads > 0 ORDER BY ads DESC LIMIT 100`
       )
         .bind(...bf.args, ...HOSTING_ARGS)
         .all()
     ).results || [];
+  const facts = await clickFacts(env, state, [...new Set([...rows, ...botRows].filter((r) => r.ads > 0).map((r) => r.net))]);
+  const withFacts = (r) => Object.assign(r, facts.get(r.net) || { ads7: 0, burst: 0, lastAd: null, everContact: false });
+  rows.forEach(withFacts);
+  botRows.forEach(withFacts);
   const people = rows.filter(suspiciousPerson);
   const bots = botRows.filter(botClicker);
   const sus = [...bots, ...people];
+  const bursts = [...botRows.filter((r) => !rows.some((x) => x.net === r.net)), ...rows].filter(isBurst);
+  const copyIps = copyList(sus);
+  const v6Sus = sus.length - copyIps.length;
   const contacts = (totals.wa || 0) + (totals.tel || 0);
 
   const kpis = `<section class="kpis">
@@ -446,13 +532,20 @@ async function summaryView(env, state, link) {
   const alert = sus.length
     ? `<section class="alert alert--red"><span class="kpi__ic ic-red">${icon("alert", 20)}</span><div class="alert__body">
         <h2>${sus.length} ${sus.length === 1 ? "IP suspeito" : "IPs suspeitos"} no período</h2>
-        <p>${[bots.length ? `<b>${bots.length} ${bots.length === 1 ? "robô clicou" : "robôs clicaram"} no anúncio</b> (servidor que não é do Google).` : "", people.length ? `${people.length} ${people.length === 1 ? "pessoa clicou" : "pessoas clicaram"} 3 ou mais vezes no anúncio, ou 2 ou mais sem chamar no WhatsApp nem ligar.` : ""].filter(Boolean).join(" ")} Copie e cole em Google Ads → Campanha → Configurações → Exclusões de IP.</p>
-        <div class="ipchips">${sus.map((r) => `<a class="ipchip${botClicker(r) ? " ipchip--bot" : ""}" href="${esc(link({ ip: r.ip }))}" title="${esc(r.org || "")}">${botClicker(r) ? icon("server", 12) : ""}<code>${esc(r.ip)}</code></a>`).join("")}</div></div>
-        <button class="btn btn--primary" type="button" data-copy="${esc(sus.map((r) => r.ip).join("\n"))}">${icon("copy", 16)}<span>Copiar IPs</span></button></section>`
-    : `<section class="alert alert--green" data-autohide="5000"><span class="kpi__ic ic-green">${icon("shield", 20)}</span><div class="alert__body"><h2>Nenhum IP suspeito no período</h2><p>Nenhum robô clicou no anúncio e nenhum visitante clicou repetidamente sem entrar em contato.</p></div></section>`;
+        <p>${[bots.length ? `<b>${bots.length} ${bots.length === 1 ? "robô clicou" : "robôs clicaram"} no anúncio</b> (servidor que não é do Google).` : "", people.length ? `${people.length} ${people.length === 1 ? "visitante clicou" : "visitantes clicaram"} ${SUS_CLICKS} ou mais vezes no anúncio em 7 dias sem chamar no WhatsApp nem ligar.` : ""].filter(Boolean).join(" ")} ${copyIps.length ? "Copie e cole em Google Ads → Campanha → Configurações → Exclusões de IP." : ""}${v6Sus ? ` ${v6Sus === 1 ? "1 é IPv6" : v6Sus + " são IPv6"} (o endereço muda sozinho, então não adianta excluir) e fica fora da cópia.` : ""}</p>
+        <div class="ipchips">${sus.map((r) => `<a class="ipchip${botClicker(r) ? " ipchip--bot" : ""}" href="${esc(link({ ip: r.net }))}" title="${esc(r.org || "")}">${botClicker(r) ? icon("server", 12) : ""}<code>${esc(keyLabel(r.net))}</code></a>`).join("")}</div></div>
+        ${copyIps.length ? `<button class="btn btn--primary" type="button" data-copy="${esc(copyIps.join("\n"))}">${icon("copy", 16)}<span>Copiar IPs (${copyIps.length})</span></button>` : ""}</section>`
+    : `<section class="alert alert--green" data-autohide="5000"><span class="kpi__ic ic-green">${icon("shield", 20)}</span><div class="alert__body"><h2>Nenhum IP suspeito no período</h2><p>Nenhum robô clicou no anúncio e nenhum visitante clicou ${SUS_CLICKS} ou mais vezes em 7 dias sem entrar em contato.</p></div></section>`;
+
+  const burstAlert = bursts.length
+    ? `<section class="alert alert--amber"><span class="kpi__ic ic-amber">${icon("bolt", 20)}</span><div class="alert__body">
+        <h2>Rajada: ${bursts.length} ${bursts.length === 1 ? "visitante clicou" : "visitantes clicaram"} ${BURST_CLICKS} ou mais vezes no anúncio em menos de 30 minutos</h2>
+        <p>Vale conferir. Quem entrou em contato aparece aqui, mas não é marcado como suspeito.</p>
+        <div class="ipchips ipchips--amber">${bursts.map((r) => `<a class="ipchip" href="${esc(link({ ip: r.net }))}" title="${esc(r.org || "")}"><code>${esc(keyLabel(r.net))} · ${r.burst} cliques${contacted(r) ? " · contato" : ""}</code></a>`).join("")}</div></div></section>`
+    : "";
 
   const body = rows.length
-    ? `<div class="tablewrap"><table><thead><tr><th>Visitante</th><th>Local</th><th>Operadora</th><th class="n">Páginas</th><th class="n">Anúncio</th><th class="n">Contatos</th><th>Última visita</th><th>Sites</th></tr></thead><tbody>
+    ? `<div class="tablewrap"><table><thead><tr><th>Visitante</th><th>Local</th><th>Operadora</th><th class="n">Páginas</th><th class="n">Anúncio</th><th>Último clique</th><th class="n">Contatos</th><th>Última visita</th><th>Sites</th></tr></thead><tbody>
       ${rows
         .map((r) => {
           const isSus = suspicious(r);
@@ -460,19 +553,22 @@ async function summaryView(env, state, link) {
           const badges = [
             botClicker(r) ? `<span class="badge b-red">${icon("server", 12)}Robô clicando no anúncio</span>` : isSus ? `<span class="badge b-red">${icon("alert", 12)}Suspeito</span>` : "",
             srv && !botClicker(r) ? `<span class="badge b-slate">${icon("server", 12)}${isGoogle(r.org) ? "Google (revisão de anúncio)" : "Servidor / robô"}</span>` : "",
-            r.wa || r.tel ? `<span class="badge b-green">Entrou em contato</span>` : "",
+            isBurst(r) ? `<span class="badge b-amber">${icon("bolt", 12)}Rajada · ${r.burst} em 30 min</span>` : "",
+            contacted(r) ? `<span class="badge b-green">Entrou em contato</span>` : "",
+            isV6(r.net) && r.addrs > 1 ? `<span class="badge b-slate">${r.addrs} endereços IPv6</span>` : "",
           ].join("");
           const contactsCell =
             r.wa || r.tel
               ? [r.wa ? `<span class="contact" title="WhatsApp">${icon("chat", 14)}${r.wa}</span>` : "", r.tel ? `<span class="contact" title="Ligar">${icon("phone", 14)}${r.tel}</span>` : ""].join(" ")
               : '<span class="num0">0</span>';
           const sitesList = String(r.sites || "").split(",").filter(Boolean);
-          return `<tr class="row${isSus ? " sus" : ""}${srv ? " srv" : ""}" data-href="${esc(link({ ip: r.ip }))}">
-            <td><a class="ip" href="${esc(link({ ip: r.ip }))}">${esc(r.ip)}</a>${badges ? `<div class="badges">${badges}</div>` : ""}</td>
+          return `<tr class="row${isSus ? " sus" : ""}${srv ? " srv" : ""}" data-href="${esc(link({ ip: r.net }))}">
+            <td><a class="ip" href="${esc(link({ ip: r.net }))}">${esc(keyLabel(r.net))}</a>${badges ? `<div class="badges">${badges}</div>` : ""}</td>
             <td class="loc">${esc(place(r))}</td>
             <td class="org">${esc(r.org || "—")}</td>
             <td class="n">${r.views || '<span class="num0">0</span>'}</td>
             <td class="n">${r.ads ? `<b>${r.ads}</b>` : '<span class="num0">0</span>'}</td>
+            <td class="when">${r.lastAd ? `<b>${esc(fmtDate(r.lastAd))}</b><span>${esc(ago(r.lastAd))}</span>` : '<span class="num0">—</span>'}</td>
             <td class="n">${contactsCell}</td>
             <td class="when"><b>${esc(ago(r.last))}</b><span>${esc(fmtDate(r.last))}</span></td>
             <td><div class="pills">${sitesList.map((s) => `<span class="pill" title="${esc(s)}">${esc(shortSite(s))}</span>`).join("")}</div></td></tr>`;
@@ -481,12 +577,12 @@ async function summaryView(env, state, link) {
       </tbody></table></div>`
     : `<div class="empty">Nenhuma visita registrada com esses filtros.</div>`;
 
-  return `${kpis}${alert}<section class="card"><div class="card__head"><h2>Visitantes</h2><span>${rows.length} ${rows.length === 1 ? "IP" : "IPs"} · ordenado por cliques em anúncio</span></div>${body}</section>`;
+  return `${kpis}${alert}${burstAlert}<section class="card"><div class="card__head"><h2>Visitantes</h2><span>${rows.length} ${rows.length === 1 ? "visitante" : "visitantes"} · IPv6 agrupado pelo bloco /64 · ordenado por cliques em anúncio</span></div>${body}</section>`;
 }
 
 async function detailView(env, state, link) {
-  let sql = "ip = ? AND ts >= ? AND site NOT LIKE '%.pages.dev'";
-  const args = [state.ip, state.since];
+  let sql = "(net = ? OR ip = ?) AND ts >= ? AND site NOT LIKE '%.pages.dev'";
+  const args = [state.ip, state.ip, state.since];
   if (state.site) {
     sql += " AND site = ?";
     args.push(state.site);
@@ -497,31 +593,36 @@ async function detailView(env, state, link) {
   const wa = rows.filter((r) => r.kind === "whatsapp").length;
   const tel = rows.filter((r) => r.kind === "phone").length;
   const ref = rows[rows.length - 1] || {};
+  const key = ref.net || state.ip;
+  const fact = (await clickFacts(env, { ...state, servers: true }, [key])).get(key) || { ads7: 0, burst: 0, everContact: false };
+  const r0 = { org: ref.org, ads, wa, tel, ...fact };
   const srv = isServer(ref.org);
-  const isBot = srv && !isGoogle(ref.org) && ads >= 1;
-  const isSus = isBot || (!srv && (ads >= 3 || (ads >= 2 && !wa && !tel)));
+  const isBot = botClicker(r0);
+  const isSus = suspicious(r0);
+  const addrs = [...new Set(rows.map((r) => r.ip))];
   const label = { view: ["eye", "Visitou a página"], whatsapp: ["chat", "Clicou no WhatsApp"], phone: ["phone", "Clicou em Ligar"] };
 
   const profile = `<a class="back" href="${esc(link({ ip: "" }))}">${icon("back", 16)}Voltar para todos os visitantes</a>
   <section class="profile"><div>
-    <h2>${esc(state.ip)}</h2>
+    <h2>${esc(keyLabel(key))}</h2>
     <p>${esc([place(ref), ref.org].filter((x) => x && x !== "—").join(" · "))}</p>
-    <div class="badges">${isBot ? `<span class="badge b-red">${icon("server", 12)}Robô clicando no anúncio</span>` : isSus ? `<span class="badge b-red">${icon("alert", 12)}Suspeito</span>` : ""}${srv && !isBot ? `<span class="badge b-slate">${icon("server", 12)}${isGoogle(ref.org) ? "Google (revisão de anúncio)" : "Servidor / robô"}</span>` : ""}${wa || tel ? '<span class="badge b-green">Entrou em contato</span>' : ""}</div>
+    <div class="badges">${isBot ? `<span class="badge b-red">${icon("server", 12)}Robô clicando no anúncio</span>` : isSus ? `<span class="badge b-red">${icon("alert", 12)}Suspeito</span>` : ""}${srv && !isBot ? `<span class="badge b-slate">${icon("server", 12)}${isGoogle(ref.org) ? "Google (revisão de anúncio)" : "Servidor / robô"}</span>` : ""}${isBurst(r0) ? `<span class="badge b-amber">${icon("bolt", 12)}Rajada · ${r0.burst} em 30 min</span>` : ""}${contacted(r0) ? '<span class="badge b-green">Entrou em contato</span>' : ""}</div>
+    ${isV6(key) ? `<p>${addrs.length} ${addrs.length === 1 ? "endereço IPv6" : "endereços IPv6"} neste bloco · IPv6 muda sozinho, então não entra na lista de exclusão</p>` : ""}
   </div>
   <div class="mini"><div><b>${views}</b><span>páginas</span></div><div><b>${ads}</b><span>anúncio</span></div><div><b>${wa}</b><span>WhatsApp</span></div><div><b>${tel}</b><span>ligar</span></div></div>
-  <button class="btn" type="button" data-copy="${esc(state.ip)}">${icon("copy", 16)}<span>Copiar IP</span></button></section>`;
+  ${isV6(key) ? "" : `<button class="btn" type="button" data-copy="${esc(key)}">${icon("copy", 16)}<span>Copiar IP</span></button>`}</section>`;
 
   const table = rows.length
-    ? `<div class="tablewrap"><table><thead><tr><th>Quando</th><th>O que fez</th><th>Site</th><th>Página</th><th>Origem</th><th>Navegador</th></tr></thead><tbody>
+    ? `<div class="tablewrap"><table><thead><tr><th>Quando</th><th>O que fez</th><th>Site</th><th>Página</th><th>Origem</th>${isV6(key) ? "<th>Endereço</th>" : ""}<th>Navegador</th></tr></thead><tbody>
       ${rows
         .map((r) => {
-          const [ic, text] = label[r.kind] || ["eye", r.kind];
+          const [ic, text] = r.kind === "view" && r.gclid ? ["ad", "Clicou no anúncio"] : label[r.kind] || ["eye", r.kind];
           return `<tr><td class="when"><b>${esc(fmtDate(r.ts))}</b><span>${esc(ago(r.ts))}</span></td>
           <td><span class="ev ev--${esc(r.kind)}">${icon(ic, 15)}${esc(text)}</span>${r.ctx ? `<div class="ua">${esc(r.ctx)}</div>` : ""}</td>
           <td><span class="pill">${esc(shortSite(r.site))}</span></td>
           <td class="path">${esc(r.path)}</td>
           <td>${r.gclid ? '<span class="badge b-blue">Google Ads</span>' : r.ref ? `<span class="ua">${esc(r.ref)}</span>` : '<span class="ua">Acesso direto</span>'}</td>
-          <td class="ua">${esc(r.ua)}</td></tr>`;
+          ${isV6(key) ? `<td class="path">${esc(r.ip)}</td>` : ""}<td class="ua">${esc(r.ua)}</td></tr>`;
         })
         .join("")}
       </tbody></table></div>`
